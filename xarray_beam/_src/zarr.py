@@ -19,6 +19,7 @@ from collections.abc import Mapping, Set
 import concurrent.futures
 import dataclasses
 import logging
+import math
 import os
 import pprint
 import tempfile
@@ -48,13 +49,18 @@ WritableStore = str | zarr_storage.StoreLike | os.PathLike[str]
 def _infer_chunks(dataset: xarray.Dataset) -> dict[str, int]:
   """Infer chunks for an xarray.Dataset loaded from Zarr."""
   # The original Zarr array chunks (as tuples) are stored in the "encoding"
-  # dictionary on each DataArray object.
+  # dictionary on each DataArray object. For sharded Zarr v3 arrays, prefer
+  # shard sizes over inner chunk sizes so keys align with shard boundaries.
 
   chunks_sets = collections.defaultdict(set)
   for name, variable in dataset.items():
     # exclude variables that are indexed, which are loaded into memory already
     if name not in dataset.indexes:
-      for dim, size in zip(variable.dims, variable.encoding['chunks']):
+      shards = variable.encoding.get('shards')
+      sizes = shards if shards is not None else variable.encoding['chunks']
+      for dim, size in zip(variable.dims, sizes):
+        if dataset.sizes[dim] > 0:
+          size = min(size, dataset.sizes[dim])
         chunks_sets[dim].add(size)
 
   chunks = {}
@@ -74,9 +80,10 @@ def open_zarr(
 ) -> tuple[xarray.Dataset, dict[str, int]]:
   """Returns a lazily indexable xarray.Dataset and chunks from a Zarr store.
 
-  Only Zarr stores with the consistent chunking between non-indexed variables
-  (i.e., those for which the ``Dataset.chunks`` property is valid) can be
-  opened.
+  Only Zarr stores with consistent chunking (or sharding, for sharded Zarr v3
+  stores) between non-indexed variables can be opened. For sharded Zarr v3
+  stores, the returned chunk sizes correspond to the outer shard sizes rather
+  than inner chunk sizes.
 
   Args:
     store: Xarray compatible Zarr store to open.
@@ -85,7 +92,8 @@ def open_zarr(
 
   Returns:
     (dataset, chunks) pair, consisting of a Dataset with the contents of the
-    Zarr store and a dict mapping from dimensions to integer chunk sizes.
+    Zarr store and a dict mapping from dimensions to integer chunk (or shard)
+    sizes.
   """
   if 'chunks' in kwargs:
     raise TypeError(
@@ -330,6 +338,39 @@ def _finalize_chunks(
   return finalized_chunks
 
 
+def _resolve_zarr_format(
+    zarr_shards: Mapping[str, int] | None,
+    zarr_format: int | None,
+) -> int | None:
+  """Resolve and validate zarr_format when zarr_shards is specified."""
+  if zarr_shards is not None:
+    if zarr_format is None:
+      return 3
+    if zarr_format != 3:
+      raise ValueError(
+          'zarr_shards is only supported with zarr_format=3, '
+          f'got {zarr_format=}'
+      )
+  return zarr_format
+
+
+def _round_up_full_dim_shards(
+    sizes: Mapping[str, int],
+    chunks: Mapping[str, int],
+    shards: Mapping[str, int],
+) -> dict[str, int]:
+  """Round full-dimension shard sizes up to integer multiples of chunk sizes."""
+  # Zarr shards are currently constrained to be an integer multiple of chunk
+  # sizes, which means shard sizes must be rounded up to be larger than the full
+  # dimension size. This will likely be relaxed in the future:
+  # https://github.com/zarr-developers/zarr-extensions/issues/34
+  rounded = dict(shards)
+  for k in rounded:
+    if chunks[k] > 0 and rounded[k] == sizes[k]:
+      rounded[k] = math.ceil(rounded[k] / chunks[k]) * chunks[k]
+  return rounded
+
+
 def _finalize_setup_zarr_args(
     template: xarray.Dataset,
     chunks: Mapping[str, int] | None,
@@ -343,7 +384,15 @@ def _finalize_setup_zarr_args(
   chunks = _finalize_chunks(template, chunks)
   if shards is not None:
     shards = _finalize_chunks(template, chunks | shards)  # pyrefly: ignore[unsupported-operation]
-    if not all(shards[k] % chunks[k] == 0 for k in chunks):
+    shards = _round_up_full_dim_shards(
+        template.sizes, chunks, shards  # pyrefly: ignore[bad-argument-type]
+    )
+    if not all(
+        shards[k] == 0
+        if chunks[k] == 0
+        else shards[k] > 0 and shards[k] % chunks[k] == 0
+        for k in chunks
+    ):
       # raise a better error message than the user would see from zarr-python
       raise ValueError(
           'shard sizes are not all evenly divisible by chunk sizes: '
@@ -403,6 +452,8 @@ def _setup_zarr(
     _check_valid_encoding(encoding, template)
 
   template = _make_template_from_chunked(template)
+
+  zarr_format = _resolve_zarr_format(zarr_shards, zarr_format)
 
   # inconsistent chunks in encoding can lead to spurious failures in xarray:
   # https://github.com/pydata/xarray/issues/5219
@@ -486,10 +537,10 @@ def setup_zarr(
     zarr_shards: optional sharding scheme to use for Zarr. Only valid if using
       zarr_format=3. Shards of -1 use the full dimension size from the dataset,
       like dask.array. Unspecified shard sizes default to chunk sizes.
-    zarr_format: The desired zarr format to target (currently 2 or 3). The
-      default of None will attempt to determine the zarr version from store when
-      possible, otherwise defaulting to the default version used by the
-      zarr-python library installed.
+    zarr_format: The desired zarr format to target (currently 2 or 3). Defaults
+      to 3 when zarr_shards is specified; otherwise None attempts to determine
+      the zarr version from store when possible, falling back to the default
+      version used by the installed zarr-python library.
     encoding: Nested dictionary with variable names as keys and dictionaries of
       variable specific encodings as values, e.g., ``{"my_variable": {"dtype":
       "int16", "scale_factor": 0.1,}, ...}``
@@ -533,8 +584,9 @@ def validate_zarr_chunk(
       without array values.
     zarr_chunks: chunking scheme to use for Zarr. If set, overrides the chunking
       scheme on already chunked arrays in template.
-    zarr_shards: optional sharding scheme to use for Zarr. If set, checked
-      instead of zarr_chunks to verify that a full write is being done.
+    zarr_shards: optional sharding scheme to use for Zarr. If set, dimensions in
+      zarr_shards are checked at shard granularity and omitted dimensions fall
+      back to zarr_chunks (or template's Dask chunks when zarr_chunks is None).
   """
   unexpected_indexes = [k for k in chunk.indexes if k not in template.indexes]
   if unexpected_indexes:
@@ -554,8 +606,17 @@ def validate_zarr_chunk(
             f'{expected_index}\nvs.\n{actual_index}\n{key=}.'
         )
 
-  expected_chunks = zarr_shards if zarr_shards is not None else zarr_chunks
-  expected_name = 'shards' if zarr_shards is not None else 'chunks'
+  if zarr_shards is not None:
+    base_chunks = (
+        dict(zarr_chunks)
+        if zarr_chunks is not None
+        else _zarr_from_dask_chunks(template)
+    )
+    expected_chunks = base_chunks | dict(zarr_shards)
+    expected_name = 'shards'
+  else:
+    expected_chunks = zarr_chunks
+    expected_name = 'chunks'
   if expected_chunks is None:
     return
   for dim, offset in key.offsets.items():
@@ -564,6 +625,14 @@ def validate_zarr_chunk(
       continue
     if expected_chunksize == -1:
       expected_chunksize = template.sizes[dim]
+    if expected_chunksize == 0:
+      if offset != 0 or chunk.sizes[dim] != 0:
+        raise ValueError(
+            f'chunk offset {offset} and size {chunk.sizes[dim]} along '
+            f'dimension {dim!r} are not valid for zarr {expected_name} '
+            f'{expected_chunks}'
+        )
+      continue
     if offset % expected_chunksize:
       raise ValueError(
           f'chunk offset {offset} along dimension {dim!r} is not a multiple of '
@@ -693,10 +762,10 @@ class ChunksToZarr(beam.PTransform):
         zarr_format=3. Shards of -1 use the full dimension size from the
         dataset, like dask.array. Unspecified shard sizes default to chunk
         sizes.
-      zarr_format: The desired zarr format to target (currently 2 or 3). The
-        default of None will attempt to determine the zarr version from store
-        when possible, otherwise defaulting to the default version used by the
-        zarr-python library installed.
+      zarr_format: The desired zarr format to target (currently 2 or 3). Defaults
+        to 3 when zarr_shards is specified; otherwise None attempts to determine
+        the zarr version from store when possible, falling back to the default
+        version used by the installed zarr-python library.
       num_threads: the number of Dataset chunks to write in parallel per worker.
         More threads can increase throughput, but also increases memory usage
         and makes it harder for Beam runners to shard work. Note that each
@@ -714,6 +783,8 @@ class ChunksToZarr(beam.PTransform):
         path.
     """
     # pyformat: enable
+
+    zarr_format = _resolve_zarr_format(zarr_shards, zarr_format)
 
     if isinstance(template, xarray.Dataset):
       # Finalize zarr_chunks and zarr_shards, so validate_zarr_chunk() can
