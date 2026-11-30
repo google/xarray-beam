@@ -675,7 +675,8 @@ class Dataset:
       path: Zarr path to read from.
       chunks: optional mapping from dimension names to chunk sizes, or any value
         that can be passed to :py:func:`xarray_beam.normalize_chunks`. If not
-        provided, the chunk sizes will be inferred from the Zarr file.
+        provided, the chunk sizes (or shard sizes, for sharded Zarr v3 stores)
+        will be inferred from the Zarr file.
       split_vars: whether variables are split between separate elements in the
         ptransform, or all stored in the same element.
       pipeline: Beam pipeline to use for this dataset. If not provided, you will
@@ -839,28 +840,19 @@ class Dataset:
         previous_chunks=self.chunks,
     )
     if zarr_shards is not None:
-      # Zarr shards are currently constrained to be an integer multiple of
-      # chunk sizes, which means shard sizes must be rounded up to be larger
-      # than the full dimension size. This will likely be relaxed in the future:
-      # https://github.com/zarr-developers/zarr-extensions/issues/34
-      zarr_shards = dict(zarr_shards)  # pyrefly: ignore[no-matching-overload]
-      for k in zarr_shards:
-        if zarr_shards[k] == self.sizes[k]:
-          zarr_shards[k] = (
-              math.ceil(zarr_shards[k] / zarr_chunks[k]) * zarr_chunks[k]  # pyrefly: ignore[bad-index, unsupported-operation]
-          )
-      self._check_shards_or_chunks(zarr_shards, 'shards')
+      final_zarr_shards = zarr._round_up_full_dim_shards(  # pylint: disable=protected-access
+          self.sizes, zarr_chunks, zarr_shards  # pyrefly: ignore[bad-argument-type]
+      )
+      self._check_shards_or_chunks(final_zarr_shards, 'shards')
     else:
+      final_zarr_shards = None
       self._check_shards_or_chunks(zarr_chunks, 'chunks')  # pyrefly: ignore[bad-argument-type]
-
-    if zarr_shards is not None and zarr_format is None:
-      zarr_format = 3  # required for shards
 
     return self.ptransform | label >> zarr.ChunksToZarr(
         path,
         self.template,
         zarr_chunks=zarr_chunks,  # pyrefly: ignore[bad-argument-type]
-        zarr_shards=zarr_shards,
+        zarr_shards=final_zarr_shards,
         zarr_format=zarr_format,
         stage_locally=stage_locally,
     )
