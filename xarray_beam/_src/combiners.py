@@ -18,7 +18,7 @@ from collections.abc import Mapping, Sequence
 import dataclasses
 import logging
 import math
-from typing import Literal
+from typing import TypeVar
 
 import apache_beam as beam
 import numpy.typing as npt
@@ -32,6 +32,7 @@ from xarray_beam._src import core
 
 
 DimLike = str | Sequence[str] | None
+_T = TypeVar('_T')
 
 
 @dataclasses.dataclass
@@ -350,8 +351,8 @@ class MultiStageMean(beam.PTransform):
     return key, chunk
 
   def _prepare_key(
-      self, key: core.Key, chunk: xarray.Dataset
-  ) -> tuple[tuple[tuple[int, ...], core.Key], xarray.Dataset]:
+      self, key: core.Key, chunk: _T
+  ) -> tuple[tuple[tuple[int, ...], core.Key], _T]:
     assert self.bins_per_stage  # not empty
     index = _get_chunk_index(key, self.dims, self.chunks, self.sizes)
     # strip the final bin because it isn't needed for the combiner
@@ -360,8 +361,8 @@ class MultiStageMean(beam.PTransform):
     return ((bin_ids, key), chunk)
 
   def _strip_leading_fanout_bin(
-      self, bin_key: tuple[tuple[int, ...], core.Key], value: xarray.Dataset
-  ) -> tuple[tuple[tuple[int, ...], core.Key], xarray.Dataset]:
+      self, bin_key: tuple[tuple[int, ...], core.Key], value: _T
+  ) -> tuple[tuple[tuple[int, ...], core.Key], _T]:
     bin_ids, key = bin_key
     return (bin_ids[1:], key), value
 
