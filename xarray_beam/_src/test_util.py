@@ -78,7 +78,7 @@ def dummy_era5_surface_dataset(
     latitudes=73,
     longitudes=144,
     times=365 * 4,
-    freq='6H',
+    freq='6h',
 ):
   """A mock version of the Pangeo ERA5 surface reanalysis dataset."""
   # based on: gs://pangeo-era5/reanalysis/spatial-analysis

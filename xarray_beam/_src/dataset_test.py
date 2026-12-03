@@ -1262,7 +1262,7 @@ class EndToEndTest(test_util.TestCase):
 
   def test_bytes_per_chunk_and_chunk_count(self):
     source_ds = test_util.dummy_era5_surface_dataset(
-        variables=2, latitudes=73, longitudes=144, times=365, freq='24H'
+        variables=2, latitudes=73, longitudes=144, times=365, freq='24h'
     )
 
     xbeam_ds = xbeam.Dataset.from_xarray(
@@ -1288,7 +1288,7 @@ class EndToEndTest(test_util.TestCase):
     output_path = self.create_tempdir('output').full_path
 
     source_ds = test_util.dummy_era5_surface_dataset(
-        variables=2, latitudes=73, longitudes=144, times=365, freq='24H'
+        variables=2, latitudes=73, longitudes=144, times=365, freq='24h'
     )
     source_ds.chunk({'time': 90}).to_zarr(input_path)
 
@@ -1309,7 +1309,7 @@ class EndToEndTest(test_util.TestCase):
     input_path = self.create_tempdir('source').full_path
     output_path = self.create_tempdir('output').full_path
 
-    source_ds = test_util.dummy_era5_surface_dataset(times=365, freq='24H')
+    source_ds = test_util.dummy_era5_surface_dataset(times=365, freq='24h')
     source_ds.chunk({'time': 90}).to_zarr(input_path)
 
     transform = (
@@ -1330,7 +1330,7 @@ class EndToEndTest(test_util.TestCase):
     output_path = self.create_tempdir('output').full_path
 
     source_ds = test_util.dummy_era5_surface_dataset(
-        latitudes=73, longitudes=144, times=365, freq='24H'
+        latitudes=73, longitudes=144, times=365, freq='24h'
     )
     source_ds.chunk({'time': 90}).to_zarr(input_path)
 
@@ -1359,7 +1359,7 @@ class EndToEndTest(test_util.TestCase):
     climatology_path = self.create_tempdir('climatology').full_path
 
     source_ds = test_util.dummy_era5_surface_dataset(
-        latitudes=73, longitudes=144, times=365, freq='24H'
+        latitudes=73, longitudes=144, times=365, freq='24h'
     )
     source_ds.chunk({'time': 30}).to_zarr(input_path)
 
