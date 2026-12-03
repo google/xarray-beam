@@ -27,7 +27,7 @@ class Era5ClimatologyTest(test_util.TestCase):
     input_path = self.create_tempdir('source').full_path
     output_path = self.create_tempdir('destination').full_path
 
-    input_ds = test_util.dummy_era5_surface_dataset(times=90 * 24, freq='1H')
+    input_ds = test_util.dummy_era5_surface_dataset(times=90 * 24, freq='1h')
     input_ds.chunk({'time': 31}).to_zarr(input_path)
 
     expected = input_ds.groupby('time.month').apply(
