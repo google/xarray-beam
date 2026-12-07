@@ -66,10 +66,9 @@ class Era5RechunkTest(test_util.TestCase):
       xbeam_rechunk.main([])
 
     output_ds = xarray.open_zarr(output_path)
-    self.assertEqual(
-        {k: v[0] for k, v in output_ds.chunks.items()},
-        {'latitude': 5, 'longitude': 5, 'time': 365},
-    )
+    actual_chunks = {k: v.encoding['chunks'] for k, v in output_ds.items()}
+    expected_chunks = {k: (365, 5, 5) for k, v in output_ds.items()}
+    self.assertEqual(actual_chunks, expected_chunks)
     actual_shards = {k: v.encoding['shards'] for k, v in output_ds.items()}
     expected_shards = {k: (365, 10, 10) for k, v in output_ds.items()}
     self.assertEqual(actual_shards, expected_shards)
