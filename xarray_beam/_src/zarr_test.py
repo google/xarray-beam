@@ -16,6 +16,7 @@ import re
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import apache_beam as beam
 import dask.array as da
 import numpy as np
 import pandas as pd
@@ -42,6 +43,158 @@ class DatasetToZarrTest(test_util.TestCase):
     xarray.testing.assert_identical(roundtripped_ds, source_ds)
     self.assertEqual(roundtripped_ds.chunks, {})
     self.assertEqual(chunks, {'x': 2})
+
+  @parameterized.parameters(dict(zarr_format=2), dict(zarr_format=3))
+  def test_open_zarr_unsharded_formats(self, zarr_format):
+    """open_zarr infers inner chunk sizes for unsharded Zarr v2 and v3 stores."""
+    source_ds = xarray.Dataset(
+        {'foo': (('x', 'y'), np.arange(12).reshape(4, 3))},
+        coords={'x': np.arange(4), 'y': np.arange(3)},
+    )
+    temp_dir = self.create_tempdir().full_path
+    source_ds.chunk({'x': 2, 'y': 2}).to_zarr(temp_dir, zarr_format=zarr_format)
+    roundtripped_ds, chunks = xbeam.open_zarr(temp_dir)
+    xarray.testing.assert_identical(roundtripped_ds, source_ds)
+    self.assertEqual(roundtripped_ds.chunks, {})
+    self.assertEqual(chunks, {'x': 2, 'y': 2})
+    self.assertIsNone(roundtripped_ds['foo'].encoding.get('shards'))
+
+  def test_open_zarr_sharded_v3(self):
+    """open_zarr infers outer shard sizes while preserving inner chunk encoding."""
+    source_ds = xarray.Dataset(
+        {
+            'foo': (('x', 'y'), np.arange(72).reshape(12, 6)),
+            'bar': ('x', np.arange(12)),
+        },
+        coords={'x': np.arange(12), 'y': np.arange(6)},
+        attrs={'title': 'sharded'},
+    )
+    temp_dir = self.create_tempdir().full_path
+    source_ds.to_zarr(
+        temp_dir,
+        zarr_format=3,
+        encoding={
+            'foo': {'chunks': (2, 3), 'shards': (6, 6)},
+            'bar': {'chunks': (2,), 'shards': (6,)},
+        },
+    )
+    roundtripped_ds, chunks = xbeam.open_zarr(temp_dir)
+    xarray.testing.assert_identical(roundtripped_ds, source_ds)
+    self.assertEqual(roundtripped_ds.chunks, {})
+    self.assertEqual(chunks, {'x': 6, 'y': 6})
+    self.assertEqual(roundtripped_ds['foo'].encoding['chunks'], (2, 3))
+    self.assertEqual(roundtripped_ds['foo'].encoding['shards'], (6, 6))
+
+    actual_chunks = test_util.EagerPipeline() | xbeam.DatasetToChunks(
+        roundtripped_ds, chunks
+    )
+    expected_chunks = [
+        (xbeam.Key({'x': 0, 'y': 0}), source_ds.isel(x=slice(0, 6))),
+        (xbeam.Key({'x': 6, 'y': 0}), source_ds.isel(x=slice(6, 12))),
+    ]
+    self.assertIdenticalChunks(expected_chunks, actual_chunks)
+
+  def test_open_zarr_sharded_v3_partial_end_shard(self):
+    """open_zarr handles a trailing partial shard whose length is not a chunk multiple."""
+    source_ds = xarray.Dataset(
+        {'foo': ('lat', np.arange(721, dtype=np.float32))},
+        coords={'lat': np.linspace(-90.0, 90.0, 721)},
+    )
+    temp_dir = self.create_tempdir().full_path
+    source_ds.to_zarr(
+        temp_dir,
+        zarr_format=3,
+        encoding={'foo': {'chunks': (45,), 'shards': (405,)}},
+    )
+    roundtripped_ds, chunks = xbeam.open_zarr(temp_dir)
+    self.assertEqual(chunks, {'lat': 405})
+    actual_chunks = test_util.EagerPipeline() | xbeam.DatasetToChunks(
+        roundtripped_ds, chunks
+    )
+    expected_chunks = [
+        (xbeam.Key({'lat': 0}), source_ds.isel(lat=slice(0, 405))),
+        (xbeam.Key({'lat': 405}), source_ds.isel(lat=slice(405, 721))),
+    ]
+    self.assertIdenticalChunks(expected_chunks, actual_chunks)
+    self.assertEqual(actual_chunks[1][1].sizes['lat'], 316)
+
+  def test_open_zarr_inconsistent_shards(self):
+    """open_zarr raises an error when variables have different shard sizes on a dim."""
+    source_ds = xarray.Dataset(
+        {
+            'foo': ('x', np.arange(12)),
+            'bar': ('x', np.arange(12)),
+        },
+    )
+    temp_dir = self.create_tempdir().full_path
+    source_ds.to_zarr(
+        temp_dir,
+        zarr_format=3,
+        encoding={
+            'foo': {'chunks': (2,), 'shards': (4,)},
+            'bar': {'chunks': (2,), 'shards': (6,)},
+        },
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        "inconsistent chunk sizes on Zarr dataset for dimension 'x': {4, 6}",
+    ):
+      xbeam.open_zarr(temp_dir)
+
+  def test_open_zarr_mixed_sharded_and_unsharded(self):
+    """open_zarr reconciles sharded and unsharded variables with matching outer sizes."""
+    source_ds = xarray.Dataset(
+        {
+            'foo': (('x', 'y'), np.arange(72).reshape(12, 6)),
+            'bar': ('x', np.arange(12)),
+        },
+    )
+    temp_dir = self.create_tempdir().full_path
+    source_ds.to_zarr(
+        temp_dir,
+        zarr_format=3,
+        encoding={
+            'foo': {'chunks': (2, 3), 'shards': (6, 6)},
+            'bar': {'chunks': (6,)},
+        },
+    )
+    roundtripped_ds, chunks = xbeam.open_zarr(temp_dir)
+    xarray.testing.assert_identical(roundtripped_ds, source_ds)
+    self.assertEqual(chunks, {'x': 6, 'y': 6})
+
+  def test_open_zarr_clamps_oversized_shards(self):
+    """open_zarr clamps rounded-up shard sizes to dim size for Rechunk."""
+    source_ds = xarray.Dataset(
+        {
+            'foo': ('x', np.arange(19, dtype='int64')),
+            'bar': ('x', -np.arange(19, dtype='int64')),
+        },
+    )
+    temp_dir = self.create_tempdir().full_path
+    source_ds.to_zarr(
+        temp_dir,
+        zarr_format=3,
+        encoding={
+            'foo': {'chunks': (10,), 'shards': (20,)},
+            'bar': {'chunks': (15,), 'shards': (30,)},
+        },
+    )
+    roundtripped_ds, chunks = xbeam.open_zarr(temp_dir)
+    xarray.testing.assert_identical(roundtripped_ds, source_ds)
+    self.assertEqual(chunks, {'x': 19})
+
+    rechunked = (
+        test_util.EagerPipeline()
+        | xbeam.DatasetToChunks(roundtripped_ds, chunks)
+        | xbeam.Rechunk(
+            roundtripped_ds.sizes,
+            source_chunks=chunks,
+            target_chunks={'x': -1},
+            itemsize=8,
+        )
+    )
+    self.assertLen(rechunked, 1)
+    xarray.testing.assert_identical(rechunked[0][1], source_ds)
 
   def test_open_zarr_inconsistent(self):
     source_ds = xarray.Dataset(
@@ -795,6 +948,373 @@ class DatasetToZarrTest(test_util.TestCase):
     )
     actual = xarray.open_zarr(temp_dir, consolidated=True)
     xarray.testing.assert_identical(actual, dataset)
+
+  def test_chunks_to_zarr_sharded_with_scalar_var_and_stage_locally_false(self):
+    """Writes a sharded store with a scalar variable and stage_locally=False."""
+    dataset = xarray.Dataset(
+        {
+            'foo': ('x', np.arange(12)),
+            'scalar': ((), np.int64(42)),
+        },
+        coords={'x': np.arange(12)},
+    )
+    template = xbeam.make_template(dataset)
+    inputs = [
+        (xbeam.Key({'x': 0}, {'foo'}), dataset[['foo']].isel(x=slice(0, 6))),
+        (xbeam.Key({'x': 6}, {'foo'}), dataset[['foo']].isel(x=slice(6, 12))),
+        (xbeam.Key({}, {'scalar'}), dataset[['scalar']]),
+    ]
+    temp_dir = self.create_tempdir().full_path
+    inputs | xbeam.ChunksToZarr(
+        temp_dir,
+        template=template,
+        zarr_chunks={'x': 2},
+        zarr_shards={'x': 6},
+        zarr_format=3,
+        stage_locally=False,
+    )
+    opened, shards = xbeam.open_zarr(temp_dir)
+    xarray.testing.assert_identical(dataset, opened)
+    self.assertEqual(shards, {'x': 6})
+    self.assertEqual(opened['foo'].encoding['chunks'], (2,))
+    self.assertEqual(opened['foo'].encoding['shards'], (6,))
+    self.assertIsNone(opened['scalar'].encoding.get('shards'))
+
+  def test_chunks_to_zarr_sharded_lazy_template(self):
+    """Writes a sharded Zarr v3 store when the template is a lazy PCollection."""
+    dataset = xarray.Dataset(
+        {'foo': ('x', np.arange(10))},
+        coords={'x': np.arange(10)},
+    )
+    template = xbeam.make_template(dataset)
+    inputs = [
+        (xbeam.Key({'x': 0}), dataset.isel(x=slice(0, 6))),
+        (xbeam.Key({'x': 6}), dataset.isel(x=slice(6, 10))),
+    ]
+    temp_dir = self.create_tempdir().full_path
+    with beam.Pipeline('DirectRunner') as pipeline:
+      lazy_template = beam.pvalue.AsSingleton(
+          pipeline | 'CreateTemplate' >> beam.Create([template])
+      )
+      (
+          pipeline
+          | 'CreateInputs' >> beam.Create(inputs)
+          | xbeam.ChunksToZarr(
+              temp_dir,
+              template=lazy_template,
+              zarr_chunks={'x': 2},
+              zarr_shards={'x': 6},
+          )
+      )
+    opened, shards = xbeam.open_zarr(temp_dir)
+    xarray.testing.assert_identical(dataset, opened)
+    self.assertEqual(shards, {'x': 6})
+    self.assertEqual(opened['foo'].encoding['chunks'], (2,))
+    self.assertEqual(opened['foo'].encoding['shards'], (6,))
+
+  def test_chunks_to_zarr_sharded_partial_end_shard_non_multiple_of_chunk(self):
+    """Writes a trailing partial shard whose length is not a multiple of inner chunks."""
+    # lat=721 with shard=405 produces a valid trailing partial shard of length
+    # 721 - 405 = 316, which is not divisible by inner chunk size 45.
+    dataset = xarray.Dataset(
+        {'foo': ('lat', np.arange(721, dtype=np.float32))},
+        coords={'lat': np.linspace(-90.0, 90.0, 721)},
+    )
+    template = xbeam.make_template(dataset)
+    inputs = [
+        (xbeam.Key({'lat': 0}), dataset.isel(lat=slice(0, 405))),
+        (xbeam.Key({'lat': 405}), dataset.isel(lat=slice(405, 721))),
+    ]
+    self.assertEqual(inputs[1][1].sizes['lat'], 316)
+    temp_dir = self.create_tempdir().full_path
+    inputs | xbeam.ChunksToZarr(
+        temp_dir,
+        template=template,
+        zarr_chunks={'lat': 45},
+        zarr_shards={'lat': 405},
+    )
+    opened, shards = xbeam.open_zarr(temp_dir)
+    xarray.testing.assert_identical(dataset, opened)
+    self.assertEqual(shards, {'lat': 405})
+    result_zarr = zarr.open(temp_dir)
+    self.assertEqual(result_zarr['foo'].chunks, (45,))
+    self.assertEqual(result_zarr['foo'].shards, (405,))
+
+    re_read = test_util.EagerPipeline() | xbeam.DatasetToChunks(opened, shards)
+    self.assertIdenticalChunks(inputs, re_read)
+
+  def test_chunks_to_zarr_with_sharding_zarr_format_errors_and_default(self):
+    """zarr_shards defaults to Zarr v3 and rejects zarr_format=2."""
+    dataset = xarray.Dataset(
+        {'foo': ('x', np.arange(10))},
+        coords={'x': np.arange(10)},
+    )
+    template = xbeam.make_template(dataset)
+    inputs = [
+        (xbeam.Key({'x': 0}), dataset.isel(x=slice(0, 6))),
+        (xbeam.Key({'x': 6}), dataset.isel(x=slice(6, 10))),
+    ]
+    temp_dir = self.create_tempdir().full_path
+    inputs | xbeam.ChunksToZarr(
+        temp_dir,
+        template=template,
+        zarr_chunks={'x': 2},
+        zarr_shards={'x': 6},
+    )
+    opened, chunks = xbeam.open_zarr(temp_dir)
+    xarray.testing.assert_identical(dataset, opened)
+    self.assertEqual(chunks, {'x': 6})
+
+    temp_dir_v2 = self.create_tempdir().full_path
+    with self.assertRaisesRegex(
+        ValueError, 'zarr_shards is only supported with zarr_format=3'
+    ):
+      xbeam.ChunksToZarr(
+          temp_dir_v2,
+          template=template,
+          zarr_chunks={'x': 2},
+          zarr_shards={'x': 6},
+          zarr_format=2,
+      )
+
+  def test_chunks_to_zarr_eager_zarr_format_validation(self):
+    """ChunksToZarr validates zarr_format=3 eagerly even without setup or template."""
+    ds = xarray.Dataset({'foo': ('x', np.arange(12))})
+    temp_dir = self.create_tempdir().full_path
+    with self.assertRaisesRegex(
+        ValueError, 'zarr_shards is only supported with zarr_format=3'
+    ):
+      xbeam.ChunksToZarr(
+          temp_dir,
+          template=xbeam.make_template(ds),
+          zarr_chunks={'x': 2},
+          zarr_shards={'x': 6},
+          zarr_format=2,
+          needs_setup=False,
+      )
+    with self.assertRaisesRegex(
+        ValueError, 'zarr_shards is only supported with zarr_format=3'
+    ):
+      xbeam.ChunksToZarr(
+          temp_dir,
+          template=None,
+          zarr_chunks={'x': 2},
+          zarr_shards={'x': 6},
+          zarr_format=2,
+      )
+    with self.assertRaisesRegex(
+        ValueError, 'zarr_shards is only supported with zarr_format=3'
+    ):
+      xbeam.setup_zarr(
+          xbeam.make_template(ds),
+          temp_dir,
+          zarr_chunks={'x': 2},
+          zarr_shards={'x': 6},
+          zarr_format=2,
+      )
+
+  @parameterized.parameters(
+      dict(zarr_format=3),
+      dict(zarr_format=2),
+  )
+  def test_chunks_to_zarr_sharded_to_unsharded(self, zarr_format):
+    """Converting a sharded Zarr v3 store to unsharded v3 or v2 succeeds."""
+    dataset = xarray.Dataset(
+        {'foo': ('x', np.arange(12, dtype=np.float32))},
+        coords={'x': np.arange(12)},
+    )
+    src_dir = self.create_tempdir('src').full_path
+    dataset.to_zarr(
+        src_dir,
+        zarr_format=3,
+        encoding={'foo': {'chunks': (2,), 'shards': (6,)}},
+    )
+    opened, shards = xbeam.open_zarr(src_dir, use_zarr_fill_value_as_mask=False)
+    self.assertEqual(shards, {'x': 6})
+
+    dst_dir = self.create_tempdir('dst').full_path
+    (
+        test_util.EagerPipeline()
+        | xbeam.DatasetToChunks(opened, {'x': 4})
+        | xbeam.ChunksToZarr(
+            dst_dir,
+            template=xbeam.make_template(opened),
+            zarr_chunks={'x': 4},
+            zarr_format=zarr_format,
+        )
+    )
+    actual, actual_chunks = xbeam.open_zarr(dst_dir)
+    xarray.testing.assert_identical(dataset, actual)
+    self.assertEqual(actual_chunks, {'x': 4})
+    self.assertIsNone(actual['foo'].encoding.get('shards'))
+
+  @parameterized.parameters(
+      dict(zarr_shards={'x': -1}),
+      dict(zarr_shards={'x': 10}),
+  )
+  def test_chunks_to_zarr_sharded_full_dim_round_up(self, zarr_shards):
+    """Full-dimension zarr_shards round up to an integer multiple of zarr_chunks."""
+    dataset = xarray.Dataset(
+        {'foo': ('x', np.arange(10))},
+        coords={'x': np.arange(10)},
+    )
+    template = xbeam.make_template(dataset)
+    inputs = [(xbeam.Key({'x': 0}), dataset)]
+    temp_dir = self.create_tempdir().full_path
+    inputs | xbeam.ChunksToZarr(
+        temp_dir,
+        template=template,
+        zarr_chunks={'x': 4},
+        zarr_shards=zarr_shards,
+    )
+    opened, shards = xbeam.open_zarr(temp_dir)
+    xarray.testing.assert_identical(dataset, opened)
+    self.assertEqual(shards, {'x': 10})
+    self.assertEqual(opened['foo'].encoding['chunks'], (4,))
+    self.assertEqual(opened['foo'].encoding['shards'], (12,))
+
+  def test_validate_zarr_chunk_partial_shards(self):
+    """validate_zarr_chunk validates omitted shard dims via finalized zarr_chunks."""
+    dataset = xarray.Dataset(
+        {'foo': (('x', 'y'), np.zeros((6, 4)))},
+    )
+    template = xbeam.make_template(dataset)
+    with self.assertRaisesRegex(
+        ValueError,
+        "chunk offset 1 along dimension 'y' is not a multiple of zarr shards",
+    ):
+      xbeam.validate_zarr_chunk(
+          key=xbeam.Key({'x': 0, 'y': 1}),
+          chunk=dataset.isel(x=slice(0, 6), y=slice(1, 3)),
+          template=template,
+          zarr_chunks={'x': 2, 'y': 2},
+          zarr_shards={'x': 6},
+      )
+    # When both zarr_chunks and zarr_shards omit 'y', 'y' finalizes to full dim
+    # size (4), so a partial offset along 'y' must also be rejected.
+    with self.assertRaisesRegex(
+        ValueError,
+        "chunk offset 2 along dimension 'y' is not a multiple of zarr shards",
+    ):
+      xbeam.validate_zarr_chunk(
+          key=xbeam.Key({'x': 0, 'y': 2}),
+          chunk=dataset.isel(x=slice(0, 6), y=slice(2, 4)),
+          template=template,
+          zarr_chunks={'x': 2},
+          zarr_shards={'x': 6},
+      )
+
+  def test_finalize_setup_zarr_args_rejects_empty_dim_and_non_positive_sizes(
+      self,
+  ):
+    """Rejects zero-length dims and <= 0 chunk/shard sizes while allowing -1."""
+    empty_template = xbeam.make_template(
+        xarray.Dataset({'foo': ('x', np.arange(0, dtype=np.float32))})
+    )
+    with self.assertRaisesRegex(ValueError, "zero-length dimension 'x'"):
+      xbeam._src.zarr._finalize_setup_zarr_args(
+          empty_template, chunks={'x': 1}, shards={'x': 1}
+      )
+    non_empty = xbeam.make_template(
+        xarray.Dataset({'foo': ('x', np.arange(4, dtype=np.float32))})
+    )
+    for bad_size in (0, -2):
+      with self.assertRaisesRegex(ValueError, 'must be positive or -1'):
+        xbeam._src.zarr._finalize_setup_zarr_args(
+            non_empty, chunks={'x': bad_size}, shards=None
+        )
+      with self.assertRaisesRegex(ValueError, 'must be positive or -1'):
+        xbeam._src.zarr._finalize_setup_zarr_args(
+            non_empty, chunks={'x': 2}, shards={'x': bad_size}
+        )
+    # -1 continues to resolve to the full dimension size.
+    _, chunks, shards = xbeam._src.zarr._finalize_setup_zarr_args(
+        non_empty, chunks={'x': 2}, shards={'x': -1}
+    )
+    self.assertEqual(chunks, {'x': 2})
+    self.assertEqual(shards, {'x': 4})
+
+  def test_validate_zarr_chunk_partial_shards_none_chunks_and_invalid_sizes(
+      self,
+  ):
+    """Validates partial zarr_shards with zarr_chunks=None and rejects invalid dims/sizes."""
+    ds = xarray.Dataset({'foo': (('x', 'y'), np.zeros((12, 8)))})
+    template = ds.chunk({'x': 2, 'y': 4})
+    with self.assertRaisesRegex(
+        ValueError, "chunk offset 2 along dimension 'y' is not a multiple"
+    ):
+      xbeam.validate_zarr_chunk(
+          xbeam.Key({'x': 0, 'y': 2}),
+          ds.isel(x=slice(0, 6), y=slice(2, 6)),
+          template,
+          zarr_chunks=None,
+          zarr_shards={'x': 6},
+      )
+    # -1 resolves to full dimension size and passes for a full-dim chunk.
+    xbeam.validate_zarr_chunk(
+        xbeam.Key({'x': 0, 'y': 0}),
+        ds,
+        xbeam.make_template(ds),
+        zarr_chunks={'x': 2, 'y': 4},
+        zarr_shards={'x': -1, 'y': -1},
+    )
+    for bad_size in (0, -2):
+      with self.assertRaisesRegex(ValueError, 'must be positive or -1'):
+        xbeam.validate_zarr_chunk(
+            xbeam.Key({'x': 0, 'y': 0}),
+            ds,
+            xbeam.make_template(ds),
+            zarr_chunks={'x': bad_size, 'y': 4},
+        )
+    empty_ds = xarray.Dataset({'foo': ('x', np.zeros(0))})
+    with self.assertRaisesRegex(ValueError, "zero-length dimension 'x'"):
+      xbeam.validate_zarr_chunk(
+          xbeam.Key({'x': 0}),
+          empty_ds,
+          xbeam.make_template(empty_ds),
+          zarr_chunks={'x': 1},
+      )
+
+  def test_dataset_to_zarr_sharded(self):
+    """DatasetToZarr forwards zarr_shards and zarr_format to write a sharded store."""
+    dataset = xarray.Dataset(
+        {'foo': ('x', np.arange(0, 60, 10))},
+        coords={'x': np.arange(6)},
+        attrs={'meta': 'sharded_data'},
+    )
+    chunked = dataset.chunk({'x': 6})
+    temp_dir = self.create_tempdir().full_path
+    test_util.EagerPipeline() | xbeam.DatasetToZarr(
+        chunked,
+        temp_dir,
+        zarr_chunks={'x': 2},
+        zarr_shards={'x': 6},
+        zarr_format=3,
+    )
+    actual, shards = xbeam.open_zarr(temp_dir)
+    xarray.testing.assert_identical(actual, dataset)
+    self.assertEqual(shards, {'x': 6})
+    self.assertEqual(actual['foo'].encoding['chunks'], (2,))
+    self.assertEqual(actual['foo'].encoding['shards'], (6,))
+
+  def test_dataset_to_zarr_zarr_format_v2(self):
+    """DatasetToZarr forwards explicit zarr_format=2 to ChunksToZarr."""
+    dataset = xarray.Dataset(
+        {'foo': ('x', np.arange(0, 60, 10))},
+        coords={'x': np.arange(6)},
+    )
+    chunked = dataset.chunk({'x': 2})
+    temp_dir = self.create_tempdir().full_path
+    test_util.EagerPipeline() | xbeam.DatasetToZarr(
+        chunked,
+        temp_dir,
+        zarr_chunks={'x': 2},
+        zarr_format=2,
+    )
+    self.assertEqual(zarr.open(temp_dir).metadata.zarr_format, 2)
+    actual, chunks = xbeam.open_zarr(temp_dir)
+    xarray.testing.assert_identical(actual, dataset)
+    self.assertEqual(chunks, {'x': 2})
 
 
 if __name__ == '__main__':
