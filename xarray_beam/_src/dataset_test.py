@@ -690,6 +690,64 @@ class DatasetTest(test_util.TestCase):
     )
     self.assertEqual(beam_ds_bytes.chunks, {'x': 12, 'y': 6})
 
+  def test_sharded_zarr_v3_roundtrip_and_rechunk(self):
+    """Roundtrips sharded Zarr v3 and rechunks to unsharded Zarr v2."""
+    src_dir = self.create_tempdir('src').full_path
+    dst_sharded_dir = self.create_tempdir('dst_sharded').full_path
+    dst_unsharded_dir = self.create_tempdir('dst_unsharded').full_path
+    ds = xarray.Dataset(
+        {'foo': (('x', 'y'), np.arange(60, dtype=np.float32).reshape(10, 6))},
+        coords={'x': np.arange(10), 'y': np.arange(6)},
+        attrs={'meta': 'roundtrip'},
+    )
+    with beam.Pipeline() as p:
+      p |= xbeam.Dataset.from_xarray(ds, {'x': 6, 'y': 6}).to_zarr(
+          src_dir, zarr_chunks={'x': 2, 'y': 3}, zarr_shards={'x': 6, 'y': 6}
+      )
+
+    with beam.Pipeline() as p:
+      beam_ds = xbeam.Dataset.from_zarr(src_dir, pipeline=p)
+      self.assertEqual(beam_ds.chunks, {'x': 6, 'y': 6})
+      beam_ds.to_zarr(dst_sharded_dir, zarr_chunks_per_shard={'x': 3, 'y': 2})
+    opened_sharded, shards = xbeam.open_zarr(dst_sharded_dir)
+    xarray.testing.assert_identical(ds, opened_sharded)
+    self.assertEqual(shards, {'x': 6, 'y': 6})
+    self.assertEqual(opened_sharded['foo'].encoding['chunks'], (2, 3))
+    self.assertEqual(opened_sharded['foo'].encoding['shards'], (6, 6))
+
+    with beam.Pipeline() as p:
+      (
+          xbeam.Dataset.from_zarr(src_dir, pipeline=p)
+          .rechunk({'x': 5, 'y': 3})
+          .to_zarr(dst_unsharded_dir, zarr_format=2)
+      )
+    opened_v2, v2_chunks = xbeam.open_zarr(dst_unsharded_dir)
+    xarray.testing.assert_identical(ds, opened_v2)
+    self.assertEqual(v2_chunks, {'x': 5, 'y': 3})
+    self.assertIsNone(opened_v2['foo'].encoding.get('shards'))
+
+  def test_dataset_sharded_partial_end_shard_roundtrip(self):
+    """Roundtrips a sharded dataset whose trailing shard is not a chunk multiple."""
+    src_dir = self.create_tempdir('src_lat').full_path
+    dst_dir = self.create_tempdir('dst_lat').full_path
+    ds = xarray.Dataset(
+        {'foo': ('lat', np.arange(721, dtype=np.float32))},
+        coords={'lat': np.linspace(-90.0, 90.0, 721)},
+    )
+    with beam.Pipeline() as p:
+      p |= xbeam.Dataset.from_xarray(ds, {'lat': 405}).to_zarr(
+          src_dir, zarr_chunks={'lat': 45}, zarr_shards={'lat': 405}
+      )
+    with beam.Pipeline() as p:
+      beam_ds = xbeam.Dataset.from_zarr(src_dir, pipeline=p)
+      self.assertEqual(beam_ds.chunks, {'lat': 405})
+      beam_ds.to_zarr(dst_dir, zarr_chunks_per_shard={'lat': 9})
+    opened, shards = xbeam.open_zarr(dst_dir)
+    xarray.testing.assert_identical(ds, opened)
+    self.assertEqual(shards, {'lat': 405})
+    self.assertEqual(opened['foo'].encoding['chunks'], (45,))
+    self.assertEqual(opened['foo'].encoding['shards'], (405,))
+
   def test_to_zarr(self):
     temp_dir = self.create_tempdir().full_path
     ds = xarray.Dataset({'foo': ('x', np.arange(12))})
