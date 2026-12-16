@@ -1167,6 +1167,108 @@ class DatasetToZarrTest(test_util.TestCase):
     self.assertEqual(opened['foo'].encoding['chunks'], (4,))
     self.assertEqual(opened['foo'].encoding['shards'], (12,))
 
+  def test_validate_zarr_chunk_partial_shards(self):
+    """validate_zarr_chunk validates omitted shard dims via finalized zarr_chunks."""
+    dataset = xarray.Dataset(
+        {'foo': (('x', 'y'), np.zeros((6, 4)))},
+    )
+    template = xbeam.make_template(dataset)
+    with self.assertRaisesRegex(
+        ValueError,
+        "chunk offset 1 along dimension 'y' is not a multiple of zarr shards",
+    ):
+      xbeam.validate_zarr_chunk(
+          key=xbeam.Key({'x': 0, 'y': 1}),
+          chunk=dataset.isel(x=slice(0, 6), y=slice(1, 3)),
+          template=template,
+          zarr_chunks={'x': 2, 'y': 2},
+          zarr_shards={'x': 6},
+      )
+    # When both zarr_chunks and zarr_shards omit 'y', 'y' finalizes to full dim
+    # size (4), so a partial offset along 'y' must also be rejected.
+    with self.assertRaisesRegex(
+        ValueError,
+        "chunk offset 2 along dimension 'y' is not a multiple of zarr shards",
+    ):
+      xbeam.validate_zarr_chunk(
+          key=xbeam.Key({'x': 0, 'y': 2}),
+          chunk=dataset.isel(x=slice(0, 6), y=slice(2, 4)),
+          template=template,
+          zarr_chunks={'x': 2},
+          zarr_shards={'x': 6},
+      )
+
+  def test_finalize_setup_zarr_args_rejects_empty_dim_and_non_positive_sizes(
+      self,
+  ):
+    """Rejects zero-length dims and <= 0 chunk/shard sizes while allowing -1."""
+    empty_template = xbeam.make_template(
+        xarray.Dataset({'foo': ('x', np.arange(0, dtype=np.float32))})
+    )
+    with self.assertRaisesRegex(ValueError, "zero-length dimension 'x'"):
+      xbeam._src.zarr._finalize_setup_zarr_args(
+          empty_template, chunks={'x': 1}, shards={'x': 1}
+      )
+    non_empty = xbeam.make_template(
+        xarray.Dataset({'foo': ('x', np.arange(4, dtype=np.float32))})
+    )
+    for bad_size in (0, -2):
+      with self.assertRaisesRegex(ValueError, 'must be positive or -1'):
+        xbeam._src.zarr._finalize_setup_zarr_args(
+            non_empty, chunks={'x': bad_size}, shards=None
+        )
+      with self.assertRaisesRegex(ValueError, 'must be positive or -1'):
+        xbeam._src.zarr._finalize_setup_zarr_args(
+            non_empty, chunks={'x': 2}, shards={'x': bad_size}
+        )
+    # -1 continues to resolve to the full dimension size.
+    _, chunks, shards = xbeam._src.zarr._finalize_setup_zarr_args(
+        non_empty, chunks={'x': 2}, shards={'x': -1}
+    )
+    self.assertEqual(chunks, {'x': 2})
+    self.assertEqual(shards, {'x': 4})
+
+  def test_validate_zarr_chunk_partial_shards_none_chunks_and_invalid_sizes(
+      self,
+  ):
+    """Validates partial zarr_shards with zarr_chunks=None and rejects invalid dims/sizes."""
+    ds = xarray.Dataset({'foo': (('x', 'y'), np.zeros((12, 8)))})
+    template = ds.chunk({'x': 2, 'y': 4})
+    with self.assertRaisesRegex(
+        ValueError, "chunk offset 2 along dimension 'y' is not a multiple"
+    ):
+      xbeam.validate_zarr_chunk(
+          xbeam.Key({'x': 0, 'y': 2}),
+          ds.isel(x=slice(0, 6), y=slice(2, 6)),
+          template,
+          zarr_chunks=None,
+          zarr_shards={'x': 6},
+      )
+    # -1 resolves to full dimension size and passes for a full-dim chunk.
+    xbeam.validate_zarr_chunk(
+        xbeam.Key({'x': 0, 'y': 0}),
+        ds,
+        xbeam.make_template(ds),
+        zarr_chunks={'x': 2, 'y': 4},
+        zarr_shards={'x': -1, 'y': -1},
+    )
+    for bad_size in (0, -2):
+      with self.assertRaisesRegex(ValueError, 'must be positive or -1'):
+        xbeam.validate_zarr_chunk(
+            xbeam.Key({'x': 0, 'y': 0}),
+            ds,
+            xbeam.make_template(ds),
+            zarr_chunks={'x': bad_size, 'y': 4},
+        )
+    empty_ds = xarray.Dataset({'foo': ('x', np.zeros(0))})
+    with self.assertRaisesRegex(ValueError, "zero-length dimension 'x'"):
+      xbeam.validate_zarr_chunk(
+          xbeam.Key({'x': 0}),
+          empty_ds,
+          xbeam.make_template(empty_ds),
+          zarr_chunks={'x': 1},
+      )
+
 
 if __name__ == '__main__':
   absltest.main()

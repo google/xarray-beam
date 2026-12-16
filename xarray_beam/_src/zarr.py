@@ -333,7 +333,16 @@ def _finalize_chunks(
   finalized_chunks = {}
   for dim, size in dataset.sizes.items():
     assert isinstance(dim, str)
+    if size == 0:
+      raise ValueError(
+          f'zero-length dimension {dim!r} is not supported for Zarr writes'
+      )
     c = chunks.get(dim, size)
+    if c != -1 and c <= 0:
+      raise ValueError(
+          f'chunk/shard size for dimension {dim!r} must be positive or -1, '
+          f'got {c}'
+      )
     finalized_chunks[dim] = c if c != -1 else size
   return finalized_chunks
 
@@ -581,8 +590,9 @@ def validate_zarr_chunk(
       without array values.
     zarr_chunks: chunking scheme to use for Zarr. If set, overrides the chunking
       scheme on already chunked arrays in template.
-    zarr_shards: optional sharding scheme to use for Zarr. If set, checked
-      instead of zarr_chunks to verify that a full write is being done.
+    zarr_shards: optional sharding scheme to use for Zarr. If set, dimensions in
+      zarr_shards are checked at shard granularity and omitted dimensions fall
+      back to zarr_chunks (or template's Dask chunks when zarr_chunks is None).
   """
   unexpected_indexes = [k for k in chunk.indexes if k not in template.indexes]
   if unexpected_indexes:
@@ -602,16 +612,34 @@ def validate_zarr_chunk(
             f'{expected_index}\nvs.\n{actual_index}\n{key=}.'
         )
 
-  expected_chunks = zarr_shards if zarr_shards is not None else zarr_chunks
-  expected_name = 'shards' if zarr_shards is not None else 'chunks'
+  if zarr_shards is not None:
+    base_chunks = (
+        _finalize_chunks(template, zarr_chunks)
+        if zarr_chunks is not None
+        else _zarr_from_dask_chunks(template)
+    )
+    expected_chunks = base_chunks | dict(zarr_shards)
+    expected_name = 'shards'
+  else:
+    expected_chunks = zarr_chunks
+    expected_name = 'chunks'
   if expected_chunks is None:
     return
   for dim, offset in key.offsets.items():
+    if template.sizes[dim] == 0:
+      raise ValueError(
+          f'zero-length dimension {dim!r} is not supported for Zarr writes'
+      )
     expected_chunksize = expected_chunks.get(dim)
     if expected_chunksize is None:
       continue
     if expected_chunksize == -1:
       expected_chunksize = template.sizes[dim]
+    elif expected_chunksize <= 0:
+      raise ValueError(
+          f'zarr {expected_name} size for dimension {dim!r} must be positive '
+          f'or -1, got {expected_chunksize}'
+      )
     if offset % expected_chunksize:
       raise ValueError(
           f'chunk offset {offset} along dimension {dim!r} is not a multiple of '

@@ -741,7 +741,17 @@ class Dataset:
       zarr_chunks: Mapping[str, int],
       chunks_name: Literal['shards', 'chunks'],
   ) -> None:
+    """Verify dataset chunks divide evenly into Zarr chunks or shards."""
     for k in self.chunks:
+      if self.template.sizes[k] == 0:
+        raise ValueError(
+            f'zero-length dimension {k!r} is not supported for Zarr writes'
+        )
+      if zarr_chunks[k] <= 0:
+        raise ValueError(
+            f'zarr {chunks_name} size for dimension {k!r} must be positive, '
+            f'got {zarr_chunks[k]}'
+        )
       if (
           self.chunks[k] % zarr_chunks[k]
           and self.chunks[k] != self.template.sizes[k]

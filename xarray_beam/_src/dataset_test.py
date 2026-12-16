@@ -748,6 +748,22 @@ class DatasetTest(test_util.TestCase):
     self.assertEqual(opened['foo'].encoding['chunks'], (45,))
     self.assertEqual(opened['foo'].encoding['shards'], (405,))
 
+  def test_to_zarr_rejects_empty_dim_and_non_positive_shards(self):
+    """Rejects zero-length dims and non-positive chunk/shard sizes."""
+    empty_ds = xarray.Dataset({'foo': ('x', np.zeros(0, dtype=np.float32))})
+    with self.assertRaisesRegex(ValueError, "zero-length dimension 'x'"):
+      xbeam.Dataset.from_xarray(empty_ds, {'x': 0})._check_shards_or_chunks(
+          {'x': 1}, 'shards'
+      )
+    non_empty_ds = xbeam.Dataset.from_xarray(
+        xarray.Dataset({'foo': ('x', np.zeros(4, dtype=np.float32))}),
+        {'x': 2},
+    )
+    with self.assertRaisesRegex(ValueError, 'must be positive'):
+      non_empty_ds._check_shards_or_chunks({'x': 0}, 'shards')
+    with self.assertRaisesRegex(ValueError, 'must be positive'):
+      non_empty_ds._check_shards_or_chunks({'x': -2}, 'shards')
+
   def test_to_zarr(self):
     temp_dir = self.create_tempdir().full_path
     ds = xarray.Dataset({'foo': ('x', np.arange(12))})
