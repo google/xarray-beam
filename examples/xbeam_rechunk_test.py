@@ -16,6 +16,7 @@
 from absl.testing import absltest
 from absl.testing import flagsaver
 import xarray
+import xarray_beam as xbeam
 from xarray_beam._src import test_util
 
 from . import xbeam_rechunk
@@ -72,6 +73,38 @@ class Era5RechunkTest(test_util.TestCase):
     actual_shards = {k: v.encoding['shards'] for k, v in output_ds.items()}
     expected_shards = {k: (365, 10, 10) for k, v in output_ds.items()}
     self.assertEqual(actual_shards, expected_shards)
+    xarray.testing.assert_identical(input_ds, output_ds)
+
+  def test_sharded_input_to_sharded_output(self):
+    """Runs the xbeam_rechunk CLI end-to-end from a sharded v3 store to new shards."""
+    input_path = self.create_tempdir('source').full_path
+    output_path = self.create_tempdir('destination').full_path
+
+    input_ds = test_util.dummy_era5_surface_dataset(
+        latitudes=20, longitudes=20, times=60
+    )
+    encoding = {
+        k: {'chunks': (10, 10, 10), 'shards': (30, 20, 20)}
+        for k in input_ds.data_vars
+    }
+    input_ds.to_zarr(input_path, zarr_format=3, encoding=encoding)
+
+    with flagsaver.flagsaver(
+        input_path=input_path,
+        output_path=output_path,
+        target_chunks='latitude=5,longitude=5,time=-1',
+        target_shards='latitude=10,longitude=10,time=-1',
+        zarr_format=3,
+    ):
+      xbeam_rechunk.main([])
+
+    output_ds, output_chunks = xbeam.open_zarr(output_path)
+    self.assertEqual(
+        output_chunks, {'time': 60, 'latitude': 10, 'longitude': 10}
+    )
+    for v in output_ds.values():
+      self.assertEqual(v.encoding['chunks'], (60, 5, 5))
+      self.assertEqual(v.encoding['shards'], (60, 10, 10))
     xarray.testing.assert_identical(input_ds, output_ds)
 
 

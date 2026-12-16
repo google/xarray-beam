@@ -1269,6 +1269,47 @@ class DatasetToZarrTest(test_util.TestCase):
           zarr_chunks={'x': 1},
       )
 
+  def test_dataset_to_zarr_sharded(self):
+    """DatasetToZarr forwards zarr_shards and zarr_format to write a sharded store."""
+    dataset = xarray.Dataset(
+        {'foo': ('x', np.arange(0, 60, 10))},
+        coords={'x': np.arange(6)},
+        attrs={'meta': 'sharded_data'},
+    )
+    chunked = dataset.chunk({'x': 6})
+    temp_dir = self.create_tempdir().full_path
+    test_util.EagerPipeline() | xbeam.DatasetToZarr(
+        chunked,
+        temp_dir,
+        zarr_chunks={'x': 2},
+        zarr_shards={'x': 6},
+        zarr_format=3,
+    )
+    actual, shards = xbeam.open_zarr(temp_dir)
+    xarray.testing.assert_identical(actual, dataset)
+    self.assertEqual(shards, {'x': 6})
+    self.assertEqual(actual['foo'].encoding['chunks'], (2,))
+    self.assertEqual(actual['foo'].encoding['shards'], (6,))
+
+  def test_dataset_to_zarr_zarr_format_v2(self):
+    """DatasetToZarr forwards explicit zarr_format=2 to ChunksToZarr."""
+    dataset = xarray.Dataset(
+        {'foo': ('x', np.arange(0, 60, 10))},
+        coords={'x': np.arange(6)},
+    )
+    chunked = dataset.chunk({'x': 2})
+    temp_dir = self.create_tempdir().full_path
+    test_util.EagerPipeline() | xbeam.DatasetToZarr(
+        chunked,
+        temp_dir,
+        zarr_chunks={'x': 2},
+        zarr_format=2,
+    )
+    self.assertEqual(zarr.open(temp_dir).metadata.zarr_format, 2)
+    actual, chunks = xbeam.open_zarr(temp_dir)
+    xarray.testing.assert_identical(actual, dataset)
+    self.assertEqual(chunks, {'x': 2})
+
 
 if __name__ == '__main__':
   absltest.main()

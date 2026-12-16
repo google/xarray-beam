@@ -172,6 +172,96 @@ class IntegrationTest(test_util.TestCase):
     actual = xarray.open_zarr(temp_dir, consolidated=True)
     xarray.testing.assert_identical(actual, dataset)
 
+  @parameterized.named_parameters(
+      {
+          'testcase_name': 'eager_unified',
+          'template_method': 'eager',
+          'split_vars': False,
+      },
+      {
+          'testcase_name': 'eager_split_sharded_keys',
+          'template_method': 'eager',
+          'split_vars': True,
+          'shard_keys_threshold': 2,
+      },
+      {
+          'testcase_name': 'lazy_unified',
+          'template_method': 'lazy',
+          'split_vars': False,
+      },
+  )
+  def test_rechunk_sharded_zarr_v3_to_zarr(
+      self, template_method, split_vars, shard_keys_threshold=1_000_000
+  ):
+    """Rechunks a sharded Zarr v3 store to new shard and chunk sizes via DirectRunner."""
+    src_dir = self.create_tempdir('source').full_path
+    dest_dir = self.create_tempdir('destination').full_path
+
+    rs = np.random.RandomState(0)
+    raw_data = rs.randint(2**30, size=(10, 12, 8))
+    dataset = xarray.Dataset(
+        {
+            'foo': (('t', 'x', 'y'), raw_data),
+            'bar': (('t', 'x', 'y'), raw_data - 1),
+        },
+        coords={'t': np.arange(10), 'x': np.arange(12), 'y': np.arange(8)},
+        attrs={'source': 'sharded_v3'},
+    )
+    dataset.to_zarr(
+        src_dir,
+        zarr_format=3,
+        encoding={
+            'foo': {'chunks': (2, 3, 4), 'shards': (6, 6, 8)},
+            'bar': {'chunks': (2, 3, 4), 'shards': (6, 6, 8)},
+        },
+    )
+
+    on_disk, source_chunks = xbeam.open_zarr(src_dir)
+    self.assertEqual(source_chunks, {'t': 6, 'x': 6, 'y': 8})
+
+    target_chunks = {'t': 5, 'x': 2, 'y': 4}
+    target_shards = {'t': 10, 'x': 4, 'y': 8}
+    base_template = xbeam.make_template(on_disk)
+
+    with beam.Pipeline('DirectRunner') as pipeline:
+      if template_method == 'eager':
+        target_template = base_template
+      elif template_method == 'lazy':
+        target_template = beam.pvalue.AsSingleton(
+            pipeline | beam.Create([base_template])
+        )
+      else:
+        raise ValueError(f'unexpected {template_method=}')
+
+      (
+          pipeline
+          | xbeam.DatasetToChunks(
+              on_disk,
+              source_chunks,
+              split_vars=split_vars,
+              shard_keys_threshold=shard_keys_threshold,
+          )
+          | xbeam.Rechunk(
+              on_disk.sizes,
+              source_chunks,
+              target_shards,
+              itemsize=8,
+          )
+          | xbeam.ChunksToZarr(
+              dest_dir,
+              target_template,
+              zarr_chunks=target_chunks,
+              zarr_shards=target_shards,
+          )
+      )
+
+    roundtripped, roundtripped_chunks = xbeam.open_zarr(dest_dir)
+    xarray.testing.assert_identical(roundtripped, dataset)
+    self.assertEqual(roundtripped_chunks, target_shards)
+    for var in ('foo', 'bar'):
+      self.assertEqual(roundtripped[var].encoding['chunks'], (5, 2, 4))
+      self.assertEqual(roundtripped[var].encoding['shards'], (10, 4, 8))
+
 
 if __name__ == '__main__':
   absltest.main()

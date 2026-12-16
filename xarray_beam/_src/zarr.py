@@ -907,6 +907,8 @@ class DatasetToZarr(beam.PTransform):
   dataset: xarray.Dataset
   store: WritableStore
   zarr_chunks: Mapping[str, int] | None = None
+  zarr_shards: Mapping[str, int] | None = None
+  zarr_format: int | None = None
 
   def expand(self, pcoll):
     # Unchunked variables will be written eagerly via the template, so there's
@@ -916,6 +918,10 @@ class DatasetToZarr(beam.PTransform):
         pcoll
         | core.DatasetToChunks(source_dataset)
         | ChunksToZarr(
-            self.store, template=self.dataset, zarr_chunks=self.zarr_chunks
+            self.store,
+            template=self.dataset,
+            zarr_chunks=self.zarr_chunks,
+            zarr_shards=self.zarr_shards,
+            zarr_format=self.zarr_format,
         )
     )
