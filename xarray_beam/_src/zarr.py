@@ -48,13 +48,18 @@ WritableStore = str | zarr_storage.StoreLike | os.PathLike[str]
 def _infer_chunks(dataset: xarray.Dataset) -> dict[str, int]:
   """Infer chunks for an xarray.Dataset loaded from Zarr."""
   # The original Zarr array chunks (as tuples) are stored in the "encoding"
-  # dictionary on each DataArray object.
+  # dictionary on each DataArray object. For sharded Zarr v3 arrays, prefer
+  # shard sizes over inner chunk sizes so keys align with shard boundaries.
 
   chunks_sets = collections.defaultdict(set)
   for name, variable in dataset.items():
     # exclude variables that are indexed, which are loaded into memory already
     if name not in dataset.indexes:
-      for dim, size in zip(variable.dims, variable.encoding['chunks']):
+      shards = variable.encoding.get('shards')
+      sizes = shards if shards is not None else variable.encoding['chunks']
+      for dim, size in zip(variable.dims, sizes):
+        if dataset.sizes[dim] > 0:
+          size = min(size, dataset.sizes[dim])
         chunks_sets[dim].add(size)
 
   chunks = {}
@@ -74,9 +79,10 @@ def open_zarr(
 ) -> tuple[xarray.Dataset, dict[str, int]]:
   """Returns a lazily indexable xarray.Dataset and chunks from a Zarr store.
 
-  Only Zarr stores with the consistent chunking between non-indexed variables
-  (i.e., those for which the ``Dataset.chunks`` property is valid) can be
-  opened.
+  Only Zarr stores with consistent chunking (or sharding, for sharded Zarr v3
+  stores) between non-indexed variables can be opened. For sharded Zarr v3
+  stores, the returned chunk sizes correspond to the outer shard sizes rather
+  than inner chunk sizes.
 
   Args:
     store: Xarray compatible Zarr store to open.
@@ -85,7 +91,8 @@ def open_zarr(
 
   Returns:
     (dataset, chunks) pair, consisting of a Dataset with the contents of the
-    Zarr store and a dict mapping from dimensions to integer chunk sizes.
+    Zarr store and a dict mapping from dimensions to integer chunk (or shard)
+    sizes.
   """
   if 'chunks' in kwargs:
     raise TypeError(

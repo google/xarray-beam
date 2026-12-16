@@ -675,7 +675,8 @@ class Dataset:
       path: Zarr path to read from.
       chunks: optional mapping from dimension names to chunk sizes, or any value
         that can be passed to :py:func:`xarray_beam.normalize_chunks`. If not
-        provided, the chunk sizes will be inferred from the Zarr file.
+        provided, the chunk sizes (or shard sizes, for sharded Zarr v3 stores)
+        will be inferred from the Zarr file.
       split_vars: whether variables are split between separate elements in the
         ptransform, or all stored in the same element.
       pipeline: Beam pipeline to use for this dataset. If not provided, you will
