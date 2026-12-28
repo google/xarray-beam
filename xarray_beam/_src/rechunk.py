@@ -82,9 +82,76 @@ def rechunking_plan(
   return plan
 
 
+def _validate_chunk_grid(inputs, offsets):
+  """Check that observed offsets tile each dimension without gaps."""
+  sizes = {dim: {} for dim in offsets}
+  for key, ds in inputs:
+    if key.offsets.keys() != offsets.keys():
+      raise ValueError('inconsistent chunk dimensions')
+    for dim, start in key.offsets.items():
+      if dim not in ds.sizes:
+        raise ValueError(f'missing chunk dimension {dim!r}')
+      if sizes[dim].setdefault(start, ds.sizes[dim]) != ds.sizes[dim]:
+        raise ValueError(f'inconsistent chunk sizes along {dim!r}')
+  for dim, starts in offsets.items():
+    for left, right in zip(starts, starts[1:]):
+      if left + sizes[dim][left] != right:
+        raise ValueError(f'expected contiguous chunks along {dim!r}')
+  return sizes
+
+
+def _fill_missing_chunks(nested, offsets, sizes):
+  """Fill holes only where other chunks establish the axis geometry."""
+  example = next(ds for ds in nested.flat if ds is not None)
+  # A lower-dimensional variable can already be present in a sibling
+  # chunk. Index it only by the axes it actually depends on.
+  axes = {
+      name: tuple(i for i, dim in enumerate(offsets) if dim in var.dims)
+      for name, var in example.variables.items()
+  }
+  siblings = collections.defaultdict(dict)
+  for index, ds in np.ndenumerate(nested):
+    if ds is None:
+      continue
+    if (
+        ds.variables.keys() != example.variables.keys()
+        or set(ds.coords) != set(example.coords)
+    ):
+      raise ValueError('cannot fill chunks with inconsistent variables')
+    for name, var in ds.variables.items():
+      ref = example.variables[name]
+      if var.dims != ref.dims or var.dtype != ref.dtype:
+        raise ValueError(f'inconsistent schema for {name!r}')
+      if len(axes[name]) < nested.ndim:
+        siblings[name][tuple(index[i] for i in axes[name])] = var
+
+  for index, ds in np.ndenumerate(nested):
+    if ds is not None:
+      continue
+    shape = dict(example.sizes)
+    for dim, i in zip(offsets, index):
+      shape[dim] = sizes[dim][offsets[dim][i]]
+    variables = {}
+    for name, var in example.variables.items():
+      position = tuple(index[i] for i in axes[name])
+      if position in siblings[name]:
+        variables[name] = siblings[name][position]
+      elif name in example.coords:
+        raise ValueError(f'cannot infer missing coordinate {name!r}')
+      elif var.dtype.kind not in 'fc':
+        raise ValueError(f'cannot fill {name!r} of dtype {var.dtype} with NaN')
+      else:
+        data = np.full(tuple(shape[d] for d in var.dims), np.nan, var.dtype)
+        variables[name] = xarray.Variable(var.dims, data, attrs=var.attrs)
+    nested[index] = xarray.Dataset(variables, attrs=example.attrs).set_coords(
+        list(example.coords)
+    )
+
+
 def _consolidate_chunks_in_var_group(
     inputs: Sequence[tuple[core.Key, xarray.Dataset]],
     combine_kwargs: Mapping[str, Any] | None,
+    fill_missing: bool = False,
 ) -> tuple[core.Key, xarray.Dataset]:
   """Consolidate chunks across offsets with identical vars."""
   unique_offsets = collections.defaultdict(set)
@@ -118,16 +185,22 @@ def _consolidate_chunks_in_var_group(
   offset_index = core.compute_offset_index(offsets)
   shape = [len(v) for v in offsets.values()]
   nested_array = np.empty(dtype=object, shape=shape)
-  if np.prod(shape) != len(inputs):
+  missing = math.prod(shape) != len(inputs)
+  if missing and not fill_missing:
     raise ValueError(
         f'some expected chunks are missing for vars={cur_vars} '
         f'shape: {shape} len(inputs): {len(inputs)}'
     )
 
+  if fill_missing:
+    sizes = _validate_chunk_grid(inputs, offsets)
   for key, chunk in inputs:
     nested_key = tuple(offset_index[dim][key.offsets[dim]] for dim in offsets)
     assert nested_array[nested_key] is None
     nested_array[nested_key] = chunk
+
+  if fill_missing and missing:
+    _fill_missing_chunks(nested_array, offsets, sizes)
 
   kwargs = dict(
       data_vars='minimal',
@@ -135,6 +208,10 @@ def _consolidate_chunks_in_var_group(
       join='exact',
       combine_attrs='override',
   )
+  if missing:
+    # Verify overlapping lower-dimensional variables even if xarray's
+    # default changes to compat='override'.
+    kwargs['compat'] = 'no_conflicts'
   if combine_kwargs is not None:
     kwargs.update(combine_kwargs)
 
@@ -167,8 +244,16 @@ def _consolidate_chunks_in_var_group(
 def consolidate_chunks(
     inputs: Iterable[tuple[core.Key, xarray.Dataset]],
     combine_kwargs: Mapping[str, Any] | None = None,
+    *,
+    fill_missing: bool = False,
 ) -> Iterable[tuple[core.Key, xarray.Dataset]]:
-  """Consolidate chunks across offsets into (Key, Dataset) pairs."""
+  """Consolidate chunks across offsets into (Key, Dataset) pairs.
+
+  With fill_missing=True, fill missing combinations of observed offsets
+  with NaN for floating-point and complex variables. Each axis offset must
+  occur in at least one chunk. Entirely absent outer slices cannot be
+  inferred. Coordinates must be available from other chunks.
+  """
   inputs = list(inputs)
   keys = [key for key, _ in inputs]
   if len(set(keys)) < len(keys):
@@ -192,7 +277,7 @@ def consolidate_chunks(
 
   for cur_vars, cur_inputs in inputs_by_vars.items():
     combined_key, combined_dataset = _consolidate_chunks_in_var_group(
-        cur_inputs, combine_kwargs
+        cur_inputs, combine_kwargs, fill_missing
     )
     yield combined_key, combined_dataset
 
@@ -309,9 +394,14 @@ def _round_chunk_key(
 @core.export
 @dataclasses.dataclass
 class ConsolidateChunks(beam.PTransform):
-  """Consolidate existing chunks across offsets into bigger chunks."""
+  """Consolidate existing chunks across offsets into bigger chunks.
+
+  Set fill_missing=True to fill holes within each observed output group
+  as in consolidate_chunks. Fully absent groups are never synthesized.
+  """
 
   target_chunks: Mapping[str, int]
+  fill_missing: bool = False
 
   def _prepend_chunk_key(self, key, chunk):
     core.inc_counter(self.__class__, 'in-chunks')
@@ -321,7 +411,11 @@ class ConsolidateChunks(beam.PTransform):
 
   def _consolidate(self, key, inputs):
     with core.inc_timer_msec(self.__class__, 'consolidate-msec'):
-      ((consolidated_key, dataset),) = consolidate_chunks(inputs)
+      ((consolidated_key, dataset),) = consolidate_chunks(
+          inputs, fill_missing=self.fill_missing
+      )
+    if self.fill_missing and key != consolidated_key:
+      raise ValueError(f'cannot infer leading chunks for {key}')
     assert key == consolidated_key, (key, consolidated_key)
     core.inc_counter(self.__class__, 'out-chunks')
     core.inc_counter(self.__class__, 'out-bytes', dataset.nbytes)

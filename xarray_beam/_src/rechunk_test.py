@@ -28,6 +28,105 @@ from xarray_beam._src import test_util
 
 class RechunkTest(test_util.TestCase):
 
+  def test_fill_missing_conflicting_coordinates(self):
+    ds = xarray.Dataset(
+        {'foo': (('x', 'y'), np.zeros((2, 2)))}, coords={'x': [5, 6]}
+    )
+    key = xbeam.Key({'x': 0, 'y': 0})
+    parts = list(xbeam.split_chunks(key, ds, {'x': 1, 'y': 1}))
+    k, part = parts[1]
+    parts[1] = k, part.assign_coords(x=[999])
+    with self.assertRaisesRegex(ValueError, 'combining nested dataset'):
+      list(xbeam.consolidate_chunks(parts[:-1], fill_missing=True))
+
+  def test_fill_missing_diagonal(self):
+    key = xbeam.Key({'x': 0, 'y': 0}, {'foo'})
+    ds = xarray.Dataset(
+        {'foo': (('x', 'y'), np.array([[1j, 2j], [3j, 4j]]))}
+    )
+    parts = list(xbeam.split_chunks(key, ds, {'x': 1, 'y': 1}))
+    expected = ds.copy(deep=True)
+    expected.foo.values[[0, 1], [1, 0]] = np.nan
+    actual = list(xbeam.consolidate_chunks(parts[::3], fill_missing=True))
+    self.assertIdenticalChunks(actual, [(key, expected)])
+
+  def test_fill_missing_whole_slice(self):
+    ds = xarray.Dataset({'a': ('x', np.arange(6))})
+    key = xbeam.Key({'x': 0})
+    parts = list(xbeam.split_chunks(key, ds, {'x': 2}))
+    with self.assertRaisesRegex(ValueError, 'contiguous'):
+      list(xbeam.consolidate_chunks(parts[::2], fill_missing=True))
+    # There is no information about the trailing extent in the input.
+    actual = list(xbeam.consolidate_chunks(parts[:2], fill_missing=True))
+    self.assertIdenticalChunks(actual, [(key, ds.isel(x=slice(4)))])
+
+  def test_fill_missing_unknown_coordinate(self):
+    ds = xarray.Dataset(
+        {'a': (('x', 'y'), np.ones((2, 2)))},
+        coords={'lat': (('x', 'y'), np.arange(4).reshape(2, 2))},
+    )
+    key = xbeam.Key({'x': 0, 'y': 0})
+    parts = list(xbeam.split_chunks(key, ds, {'x': 1, 'y': 1}))
+    with self.assertRaisesRegex(ValueError, 'cannot infer missing coordinate'):
+      list(xbeam.consolidate_chunks(parts[:-1], fill_missing=True))
+
+  def test_fill_missing_inconsistent_size(self):
+    ds = xarray.Dataset({'a': (('x', 'y'), np.ones((4, 4)))})
+    key = xbeam.Key({'x': 0, 'y': 0})
+    parts = list(xbeam.split_chunks(key, ds, {'x': 2, 'y': 2}))
+    parts[0] = (key, ds.isel(x=slice(1), y=slice(2)))
+    with self.assertRaisesRegex(ValueError, 'inconsistent chunk sizes'):
+      list(xbeam.consolidate_chunks(parts[:-1], fill_missing=True))
+
+  @parameterized.parameters(0, 1, 2, 3)
+  def test_fill_missing_irregular_chunks(self, missing):
+    ds = xarray.Dataset(
+        {
+            'foo': (('x', 'y'), np.arange(15, dtype='float32').reshape(3, 5)),
+            'bar': ('x', [3, 2, 1]),
+        },
+        coords={'x': [10, 5, 0], 'y': list('abcde'), 'z': 42},
+        attrs={'units': 'example'},
+    )
+    key = xbeam.Key({'x': 0, 'y': 0})
+    chunks = list(xbeam.split_chunks(key, ds, {'x': 2, 'y': 3}))
+    dropped, _ = chunks.pop(missing)
+    expected = ds.copy(deep=True)
+    x, y = dropped.offsets['x'], dropped.offsets['y']
+    expected.foo.values[x : x + 2, y : y + 3] = np.nan
+    actual = list(xbeam.consolidate_chunks(reversed(chunks), fill_missing=True))
+    self.assertIdenticalChunks(actual, [(key, expected)])
+    self.assertEqual(actual[0][1].foo.dtype, np.float32)
+    self.assertFalse(np.isnan(ds.foo).any())
+
+  def test_fill_missing_beam(self):
+    ds = xarray.Dataset({'foo': (('x', 'y'), np.zeros((4, 4)))})
+    key = xbeam.Key({'x': 0, 'y': 0})
+    inputs = [(key, ds)] | xbeam.SplitChunks({'x': 2, 'y': 2})
+    actual = inputs[:-1] | xbeam.ConsolidateChunks(
+        {'x': -1, 'y': -1}, fill_missing=True
+    )
+    expected = ds.copy(deep=True)
+    expected.foo.values[2:, 2:] = np.nan
+    self.assertIdenticalChunks(actual, [(key, expected)])
+
+  def test_fill_missing_validation(self):
+    key = xbeam.Key({'x': 0, 'y': 0})
+    ds = xarray.Dataset({'foo': (('x', 'y'), np.ones((2, 2)))})
+    parts = list(xbeam.split_chunks(key, ds, {'x': 1, 'y': 1}))
+    with self.assertRaisesRegex(ValueError, 'expected chunks are missing'):
+      list(xbeam.consolidate_chunks(parts[:-1]))
+    with self.assertRaisesRegex(ValueError, 'not unique'):
+      list(xbeam.consolidate_chunks(parts + parts[:1], fill_missing=True))
+    with self.assertRaisesRegex(ValueError, 'contiguous'):
+      gap = parts[:2] + [(xbeam.Key({'x': 2, 'y': 0}), parts[2][1])]
+      list(xbeam.consolidate_chunks(gap, fill_missing=True))
+    with self.assertRaisesRegex(ValueError, 'NaN'):
+      ints = [(k, v.astype(int)) for k, v in parts[:-1]]
+      list(xbeam.consolidate_chunks(ints, fill_missing=True))
+    self.assertEmpty(list(xbeam.consolidate_chunks([], fill_missing=True)))
+
+
   def test_normalize_chunks(self):
     inputs = {'x': 3, 'y': 4}
     dim_sizes = {'x': 30, 'y': 20}
